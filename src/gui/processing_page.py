@@ -1,7 +1,7 @@
 import os
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QPushButton, QLabel, QHBoxLayout, 
-    QTableWidget, QTableWidgetItem, QFileDialog, QInputDialog, QMessageBox, QHeaderView, QSizePolicy
+    QTableWidget, QTableWidgetItem, QFileDialog, QInputDialog, QMessageBox, QHeaderView, QSizePolicy, QComboBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread, pyqtSlot
 from PyQt6.QtGui import QPixmap, QTransform
@@ -12,18 +12,20 @@ class EstimationWorker(QThread):
     """
     Worker thread to estimate compressed size without blocking the UI.
     """
-    finished = pyqtSignal(int, int) # row, size
+    result_ready = pyqtSignal(str, object) # file path, size (int or None)
 
-    def __init__(self, row, file_path, engine):
+    def __init__(self, file_path, engine):
         super().__init__()
-        self.row = row
         self.file_path = file_path
         self.engine = engine
+        self.level = "normal"
 
     def run(self):
-        size = self.engine.get_compressed_size(self.file_path)
-        if size is not None:
-            self.finished.emit(self.row, size)
+        try:
+            size = self.engine.get_compressed_size(self.file_path, self.level)
+        except Exception:
+            size = None
+        self.result_ready.emit(self.file_path, size)
 
 class ProcessingPage(QWidget):
     """
@@ -37,6 +39,9 @@ class ProcessingPage(QWidget):
         self.current_mode = "" # compress, convert, rename
         self.file_list = []    # List of absolute file paths in current order
         self.workers = {}      # map path -> worker (using path instead of row index now)
+        self.active_workers = set() # Keep replaced workers alive until their threads stop
+        self.estimated_sizes = {} # map path -> estimated size
+        self.compression_levels = {} # map path -> "high" | "normal" | "low"
         self.rotations = {}    # map path -> angle
         self.thumbnails = {}   # map path -> QLabel
         self.init_ui()
@@ -72,6 +77,23 @@ class ProcessingPage(QWidget):
             QTableWidget::item {
                 padding: 10px;
             }
+            QComboBox {
+                background-color: #3d4652;
+                color: #ecf0f1;
+                border: 1px solid #7f8c8d;
+                border-radius: 5px;
+                padding: 5px;
+                font-weight: bold;
+            }
+            QComboBox::drop-down {
+                border: 0px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #2f3640;
+                color: #ecf0f1;
+                selection-background-color: #3498db;
+                border: 1px solid #7f8c8d;
+            }
         """)
 
         # Header with Back Button
@@ -100,29 +122,17 @@ class ProcessingPage(QWidget):
         
         self.layout.addLayout(header_layout)
 
-        # File Table (Reorder, Preview, Path, Size/Status, Rotation, Action)
-        self.file_table = QTableWidget(0, 6)
-        self.file_table.setWordWrap(True)
-        header = self.file_table.horizontalHeader()
-        
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed) # Reorder
-        self.file_table.setColumnWidth(0, 130)
+        self.limits_label = QLabel()
+        self.limits_label.setWordWrap(True)
+        self.limits_label.setStyleSheet(
+            "font-size: 13px; color: #ecf0f1; background-color: #2f3640; "
+            "border-radius: 6px; padding: 10px;"
+        )
+        self.layout.addWidget(self.limits_label)
 
-        
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed) # Preview
-        self.file_table.setColumnWidth(1, 350)
-        
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch) # Filename
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents) # Size
-        
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed) # Rotation
-        self.file_table.setColumnWidth(4, 150)
-        
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed) # Action
-        self.file_table.setColumnWidth(5, 150)
-        
-        self.file_table.verticalHeader().setDefaultSectionSize(220)
-        self.file_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        # File Table (Reorder, Preview, Filename, Orig Size, Level, Est Size, Rotation, Action)
+        self.file_table = QTableWidget(0, 8)
+        self.file_table.setWordWrap(True)
         self.layout.addWidget(self.file_table)
 
         # Controls
@@ -173,7 +183,11 @@ class ProcessingPage(QWidget):
     def set_mode(self, mode):
         self.current_mode = mode
         self.file_list.clear()
+        # Detach old requests; they finish safely in the background and their
+        # results are ignored because they are no longer in self.workers.
         self.workers.clear()
+        self.estimated_sizes.clear()
+        self.compression_levels.clear()
         self.rotations.clear()
         self.thumbnails.clear()
         self.file_table.setRowCount(0)
@@ -183,39 +197,70 @@ class ProcessingPage(QWidget):
         self.btn_back.setText(t("back"))
         self.btn_add_files.setText(t("add_files"))
         
+        # 0: Reorder, 1: Preview, 2: Filename, 3: Orig Size, 4: Level, 5: Est Size, 6: Rotation, 7: Action
         self.file_table.setHorizontalHeaderLabels([
             t("reorder"),
             "Img",
             t("file_path"),
             t("original_size"),
+            t("compression_level"),
+            t("estimated_size"),
             t("rotation"),
             t("remove")
         ])
 
+        header = self.file_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.file_table.setColumnWidth(0, 130)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.file_table.setColumnWidth(1, 350)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.file_table.setColumnWidth(4, 150)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.file_table.setColumnWidth(6, 150)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        self.file_table.setColumnWidth(7, 150)
+        
+        self.file_table.verticalHeader().setDefaultSectionSize(220)
+        self.file_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+
         if self.current_mode == "compress":
             self.title_label.setText(t("compress_pdf"))
             self.btn_action.setText(t("compress_pdf"))
+            self.limits_label.setText(t("compression_limits"))
             self.file_table.setColumnHidden(0, True) # Reorder
             self.file_table.setColumnHidden(1, True) # Preview
-            self.file_table.setColumnHidden(3, False) # Size
-            self.file_table.setColumnHidden(4, True)  # Rotation
+            self.file_table.setColumnHidden(3, False) # Orig Size
+            self.file_table.setColumnHidden(4, False) # Level
+            self.file_table.setColumnHidden(5, False) # Est Size
+            self.file_table.setColumnHidden(6, True)  # Rotation
         elif self.current_mode == "convert":
             self.title_label.setText(t("convert_images"))
             self.btn_action.setText(t("process"))
+            self.limits_label.setText(t("conversion_limits"))
             self.file_table.setColumnHidden(0, False) # Reorder
             self.file_table.setColumnHidden(1, False) # Preview
-            self.file_table.setColumnHidden(3, True)  # Size
-            self.file_table.setColumnHidden(4, False) # Rotation
+            self.file_table.setColumnHidden(3, True)  # Orig Size
+            self.file_table.setColumnHidden(4, True)  # Level
+            self.file_table.setColumnHidden(5, True)  # Est Size
+            self.file_table.setColumnHidden(6, False) # Rotation
         elif self.current_mode == "rename":
             self.title_label.setText(t("rename_files"))
             self.btn_action.setText(t("process"))
+            self.limits_label.setText(t("rename_limits"))
             self.file_table.setColumnHidden(0, True)
             self.file_table.setColumnHidden(1, True)
             self.file_table.setColumnHidden(3, True)
             self.file_table.setColumnHidden(4, True)
+            self.file_table.setColumnHidden(5, True)
+            self.file_table.setColumnHidden(6, True)
         else:
             self.title_label.setText(t("app_title"))
             self.btn_action.setText(t("process"))
+            self.limits_label.setText(t("general_limits"))
 
     def _format_size(self, size_bytes):
         if size_bytes is None: return t("calculating")
@@ -289,16 +334,43 @@ class ProcessingPage(QWidget):
             path_item.setFlags(path_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.file_table.setItem(row, 2, path_item)
             
-            # 3: Size
+            # 3: Original Size
             orig_size = os.path.getsize(file_path)
-            size_text = self._format_size(orig_size)
-            # If we already have a worker for this path, show calculating? 
-            # Or just show orig size as baseline.
-            size_item = QTableWidgetItem(size_text)
+            size_item = QTableWidgetItem(self._format_size(orig_size))
             size_item.setFlags(size_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.file_table.setItem(row, 3, size_item)
+
+            # 4: Compression Level (ComboBox)
+            level_container = QWidget()
+            level_layout = QHBoxLayout(level_container)
+            level_layout.setContentsMargins(5, 5, 5, 5)
+            combo = QComboBox()
+            combo.addItem(t("high"), "high")
+            combo.addItem(t("normal"), "normal")
+            combo.addItem(t("low"), "low")
             
-            # 4: Rotation
+            # Set current level
+            current_level = self.compression_levels.get(file_path, "normal")
+            index = combo.findData(current_level)
+            if index >= 0: combo.setCurrentIndex(index)
+            
+            combo.currentIndexChanged.connect(lambda idx, p=file_path, c=combo: self._on_level_changed(p, c.itemData(idx)))
+            level_layout.addWidget(combo)
+            self.file_table.setCellWidget(row, 4, level_container)
+
+            # 5: Estimated Size
+            est_text = ""
+            if file_path in self.estimated_sizes:
+                est_val = self.estimated_sizes[file_path]
+                est_text = self._format_size(est_val) if est_val is not None else "Error"
+            elif file_path in self.workers:
+                est_text = t("calculating")
+            
+            est_item = QTableWidgetItem(est_text)
+            est_item.setFlags(est_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.file_table.setItem(row, 5, est_item)
+            
+            # 6: Rotation
             rot_container = QWidget()
             rot_layout = QHBoxLayout(rot_container)
             rot_layout.setContentsMargins(5, 5, 5, 5)
@@ -308,9 +380,9 @@ class ProcessingPage(QWidget):
             rot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             rot_btn.clicked.connect(lambda checked=False, p=file_path: self._rotate_image(p))
             rot_layout.addWidget(rot_btn)
-            self.file_table.setCellWidget(row, 4, rot_container)
+            self.file_table.setCellWidget(row, 6, rot_container)
 
-            # 5: Action
+            # 7: Action
             remove_container = QWidget()
             remove_layout = QHBoxLayout(remove_container)
             remove_layout.setContentsMargins(5, 5, 5, 5)
@@ -321,10 +393,10 @@ class ProcessingPage(QWidget):
             remove_btn.setStyleSheet("background-color: #e74c3c; color: white; border-radius: 6px; padding: 10px; font-weight: bold; font-size: 14px;")
             remove_btn.clicked.connect(lambda checked=False, p=file_path: self._remove_file(p))
             remove_layout.addWidget(remove_btn)
-            self.file_table.setCellWidget(row, 5, remove_container)
+            self.file_table.setCellWidget(row, 7, remove_container)
 
-            if self.current_mode == "compress" and file_path not in self.workers:
-                self._start_estimation(row, file_path)
+            if self.current_mode == "compress" and file_path not in self.workers and file_path not in self.estimated_sizes:
+                self._start_estimation(file_path)
 
     def _move_row(self, path, delta):
         try:
@@ -339,9 +411,7 @@ class ProcessingPage(QWidget):
     def _remove_file(self, path):
         if path in self.file_list:
             self.file_list.remove(path)
-            if path in self.workers:
-                self.workers[path].terminate()
-                del self.workers[path]
+            self.workers.pop(path, None)
             if path in self.rotations: del self.rotations[path]
             if path in self.thumbnails: del self.thumbnails[path]
             self._refresh_table()
@@ -361,31 +431,57 @@ class ProcessingPage(QWidget):
         thumb = pixmap.scaled(330, 200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         self.thumbnails[path].setPixmap(thumb)
 
-    def _start_estimation(self, row, file_path):
-        worker = EstimationWorker(row, file_path, self.pdf_engine)
-        worker.finished.connect(self._on_estimation_finished)
+    def _start_estimation(self, file_path):
+        level = self.compression_levels.get(file_path, "normal")
+        worker = EstimationWorker(file_path, self.pdf_engine)
+        worker.level = level
+        worker.result_ready.connect(self._on_estimation_finished)
+        worker.finished.connect(self._on_worker_stopped)
         self.workers[file_path] = worker # Track by path
+        self.active_workers.add(worker)
         worker.start()
 
-    @pyqtSlot(int, int)
-    def _on_estimation_finished(self, row, size):
-        # Since we use refresh_table, the row might have changed.
-        # Find the path for this worker
-        target_path = None
-        for path, w in self.workers.items():
-            if w == self.sender():
-                target_path = path
-                break
-        
-        if target_path:
-            # Find current row of this path
+    def _on_level_changed(self, path, level):
+        self.compression_levels[path] = level
+        # Re-start estimation if in compress mode
+        if self.current_mode == "compress":
+            # Keep any previous thread alive until it exits; its result will
+            # be ignored once a newer worker replaces it in this mapping.
+            self.workers.pop(path, None)
+            if path in self.estimated_sizes:
+                del self.estimated_sizes[path]
+            
+            # Find row
             try:
-                curr_row = self.file_list.index(target_path)
-                item = self.file_table.item(curr_row, 3)
-                if item:
-                    item.setText(self._format_size(size))
+                row = self.file_list.index(path)
+                # Update UI to "Calculating" immediately
+                item = self.file_table.item(row, 5)
+                if item: item.setText(t("calculating"))
+                self._start_estimation(path)
             except ValueError:
                 pass
+
+    @pyqtSlot(str, object)
+    def _on_estimation_finished(self, file_path, size):
+        # Ignore results from superseded requests or files no longer displayed.
+        if self.workers.get(file_path) is not self.sender():
+            return
+
+        self.estimated_sizes[file_path] = size
+        self.workers.pop(file_path, None)
+        try:
+            curr_row = self.file_list.index(file_path)
+            item = self.file_table.item(curr_row, 5)
+            if item:
+                item.setText(self._format_size(size) if size is not None else "Error")
+        except (ValueError, OSError):
+            pass
+
+    @pyqtSlot()
+    def _on_worker_stopped(self):
+        worker = self.sender()
+        if worker is not None:
+            self.active_workers.discard(worker)
 
     def _run_action(self):
         if not self.file_list:
@@ -398,7 +494,8 @@ class ProcessingPage(QWidget):
     def _process_compress(self):
         processed_count = 0
         for path in self.file_list:
-            if self.pdf_engine.compress_pdf(path):
+            level = self.compression_levels.get(path, "normal")
+            if self.pdf_engine.compress_pdf(path, level):
                 processed_count += 1
         QMessageBox.information(self, t("completed"), t("compression_success").format(processed_count))
 

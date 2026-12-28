@@ -18,6 +18,12 @@ class PDFEngine:
         self.output_directory = "output"
         if not os.path.exists(self.output_directory):
             os.makedirs(self.output_directory)
+        
+        self.compression_levels = {
+            "high": "/screen",
+            "normal": "/ebook",
+            "low": "/printer"
+        }
 
     def _find_gs_executable(self):
         """
@@ -58,27 +64,27 @@ class PDFEngine:
                                     return full_path
         return None
 
-    def get_compressed_size(self, input_path):
+    def get_compressed_size(self, input_path, level="normal"):
         """
         Estimates the compressed size of a PDF by running Ghostscript to a temp file.
         Returns the size in bytes, or None if it fails.
         """
         if not os.path.exists(input_path):
             return None
+
+        gs_exe = self._find_gs_executable()
+        if not gs_exe:
+            return None
             
         import tempfile
         temp_fd, temp_path = tempfile.mkstemp(suffix=".pdf")
         os.close(temp_fd) # Close the file descriptor, gs will overwrite it
-        
-        gs_exe = self._find_gs_executable()
-        if not gs_exe:
-            return None
 
         command = [
             gs_exe,
             "-sDEVICE=pdfwrite",
             "-dCompatibilityLevel=1.4",
-            "-dPDFSETTINGS=/ebook",
+            f"-dPDFSETTINGS={self.compression_levels.get(level, '/ebook')}",
             "-dNOPAUSE",
             "-dQUIET",
             "-dBATCH",
@@ -87,22 +93,29 @@ class PDFEngine:
         ]
 
         try:
-            subprocess.run(command, check=True)
+            subprocess.run(command, check=True, capture_output=True, text=True)
             size = os.path.getsize(temp_path)
-            os.remove(temp_path)
             return size
-        except Exception:
+        except subprocess.CalledProcessError as e:
+            print(f"Error estimating compressed size: {e}")
+            print(f"GS Output: {e.output}")
+            print(f"GS Error: {e.stderr}")
+            return None
+        except Exception as e:
+            print(f"Unexpected error during size estimation: {e}")
+            return None
+        finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-            return None
 
-    def compress_pdf(self, input_path):
+    def compress_pdf(self, input_path, level="normal"):
         """
         Compresses a PDF file using Ghostscript. 
         If Ghostscript is not found, falls back to a simple copy.
         
         Args:
             input_path (str): The path to the input PDF file.
+            level (str): The compression level ('high', 'normal', 'low').
         """
         if not os.path.exists(input_path):
             return False
@@ -122,7 +135,7 @@ class PDFEngine:
             gs_exe,
             "-sDEVICE=pdfwrite",
             "-dCompatibilityLevel=1.4",
-            "-dPDFSETTINGS=/ebook",
+            f"-dPDFSETTINGS={self.compression_levels.get(level, '/ebook')}",
             "-dNOPAUSE",
             "-dQUIET",
             "-dBATCH",
@@ -152,24 +165,28 @@ class PDFEngine:
         
         output_path = os.path.join(self.output_directory, output_name)
         images = []
-        for path, rotation in image_data:
-            try:
-                img = Image.open(path)
-                # Convert to RGB
-                if img.mode != 'RGB':
-                    img = img.convert('RGB')
-                
-                # Apply Rotation (Pillow rotates CCW, so use -rotation for CW)
-                if rotation != 0:
-                    img = img.rotate(-rotation, expand=True)
-                
-                images.append(img)
-            except Exception as e:
-                print(f"Error loading image {path}: {e}")
-        
-        # Save first image and append the rest
-        if images:
-            images[0].save(output_path, save_all=True, append_images=images[1:])
-            return True
-        return False
+        try:
+            for path, rotation in image_data:
+                try:
+                    with Image.open(path) as source:
+                        img = source.convert('RGB')
+
+                    # Apply Rotation (Pillow rotates CCW, so use -rotation for CW)
+                    if rotation != 0:
+                        rotated = img.rotate(-rotation, expand=True)
+                        img.close()
+                        img = rotated
+
+                    images.append(img)
+                except Exception as e:
+                    print(f"Error loading image {path}: {e}")
+
+            # Save first image and append the rest
+            if images:
+                images[0].save(output_path, save_all=True, append_images=images[1:])
+                return True
+            return False
+        finally:
+            for img in images:
+                img.close()
 

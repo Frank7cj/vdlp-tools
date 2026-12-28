@@ -85,6 +85,15 @@ class SelectionPage(QWidget):
         self.subtitle_label.setStyleSheet("font-size: 18px; color: #bdc3c7;")
         self.layout.addWidget(self.subtitle_label)
 
+        self.limits_label = QLabel()
+        self.limits_label.setWordWrap(True)
+        self.limits_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.limits_label.setStyleSheet(
+            "font-size: 13px; color: #bdc3c7; background-color: #2f3640; "
+            "border-radius: 6px; padding: 10px;"
+        )
+        self.layout.addWidget(self.limits_label)
+
         # Buttons Section
         buttons_layout = QHBoxLayout()
         buttons_layout.setSpacing(20)
@@ -117,6 +126,7 @@ class SelectionPage(QWidget):
     def retranslate_ui(self):
         self.title_label.setText(t("app_title"))
         self.subtitle_label.setText(t("welcome_subtitle"))
+        self.limits_label.setText(t("general_limits"))
         self.feat_compress.retranslate_ui()
         self.feat_convert.retranslate_ui()
         self.feat_rename.retranslate_ui()
